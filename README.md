@@ -41,6 +41,16 @@ Accepts either of these formats:
 
 The reconstructed plot auto-scales vertically so overshoot and Gibbs ringing are not clipped.
 
+**Graph -> Binary / Binary -> Graph**
+
+For sending a periodic graph by eye over a lamp (for example a bulb on a rheostat):
+
+- **Graph -> Binary:** draw one full cycle, then copy the generated bit stream.
+- The stream includes calibration bits `10101010`, a compact header and scale, quantized Fourier coefficients, an 8-bit CRC, and an end marker `01010101`.
+- Bits are sent MSB-first: `1` = bulb ON, `0` = bulb OFF, one steady beat per bit (about 0.5-0.8 s per bit).
+- **Binary -> Graph:** type or paste the received bits (spaces and line breaks are ignored) and press **Decode & Plot**. The app verifies the CRC and redraws the graph.
+- Typical streams are 16 bytes (128 bits), roughly 64-102 seconds at that manual beat rate. The encoder chooses the most accurate compact representation automatically: full Fourier, odd sine, odd cosine, or odd anti-periodic.
+
 ## Accuracy
 
 The drawing is treated as a piecewise-linear function over one period. Its Fourier coefficients are computed by exact analytic integration over every drawn segment, so there is no FFT bin leakage or coarse-grid approximation. For a perfect square wave drawn with jumps at `0` and `1/2`, the odd sine coefficients match `4 / (π n)` to machine precision. For a triangle wave they match `(8 / π²)(-1)^((n-1)/2) / n²` to machine precision.

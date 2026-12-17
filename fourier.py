@@ -26,11 +26,7 @@ def _normalise_number(value):
     return value
 
 
-def fourier_coefficients(points, max_harmonic):
-    if max_harmonic < 1:
-        raise ValueError("Maximum harmonic must be at least 1.")
-    if max_harmonic > MAX_HARMONIC_LIMIT:
-        raise ValueError("Maximum harmonic must be at most %d." % MAX_HARMONIC_LIMIT)
+def _fourier_coefficients_for_harmonics(points, harmonics):
     cleaned = sorted(
         ((float(t), float(y)) for t, y in points if math.isfinite(t) and math.isfinite(y)),
         key=lambda p: p[0],
@@ -38,9 +34,8 @@ def fourier_coefficients(points, max_harmonic):
     if len(cleaned) < 2:
         raise ValueError("Not enough points to analyse.")
 
-    odd_harmonics = list(range(1, int(max_harmonic) + 1, 2))
     meta = []
-    for n in odd_harmonics:
+    for n in harmonics:
         omega = TWO_PI * n
         inv_w = 1.0 / omega
         meta.append((n, omega, inv_w, inv_w * inv_w))
@@ -77,6 +72,23 @@ def fourier_coefficients(points, max_harmonic):
     return _normalise_number(c0), coeffs
 
 
+def fourier_coefficients(points, max_harmonic):
+    if max_harmonic < 1:
+        raise ValueError("Maximum harmonic must be at least 1.")
+    if max_harmonic > MAX_HARMONIC_LIMIT:
+        raise ValueError("Maximum harmonic must be at most %d." % MAX_HARMONIC_LIMIT)
+    odd_harmonics = list(range(1, int(max_harmonic) + 1, 2))
+    return _fourier_coefficients_for_harmonics(points, odd_harmonics)
+
+
+def fourier_coefficients_full(points, max_harmonic):
+    if max_harmonic < 1:
+        raise ValueError("Maximum harmonic must be at least 1.")
+    if max_harmonic > MAX_HARMONIC_LIMIT:
+        raise ValueError("Maximum harmonic must be at most %d." % MAX_HARMONIC_LIMIT)
+    return _fourier_coefficients_for_harmonics(points, list(range(1, int(max_harmonic) + 1)))
+
+
 def evaluate_series(c0, coeffs, x):
     total = c0
     for n, a_n, b_n in coeffs:
@@ -95,6 +107,310 @@ def sample_coefficient_series(c0, coeffs, count=None):
         x = TWO_PI * t
         points.append((t, evaluate_series(c0, coeffs, x)))
     return points
+
+
+LINK_PREAMBLE_BYTE = 0xAA
+LINK_STOP_BYTE = 0x55
+LINK_MODE_FULL = 0
+LINK_MODE_ODD_SINE = 1
+LINK_MODE_ODD_COSINE = 2
+LINK_MODE_ODD_FULL = 3
+LINK_MODE_LABELS = {
+    LINK_MODE_FULL: "full Fourier",
+    LINK_MODE_ODD_SINE: "odd sine series",
+    LINK_MODE_ODD_COSINE: "odd cosine series",
+    LINK_MODE_ODD_FULL: "odd full anti-periodic",
+}
+LINK_CANDIDATES = (
+    (LINK_MODE_FULL, 7),
+    (LINK_MODE_ODD_SINE, 15),
+    (LINK_MODE_ODD_COSINE, 15),
+    (LINK_MODE_ODD_FULL, 8),
+)
+LINK_MAX_CANDIDATE_HARMONIC = 29
+LINK_SCALE_MIN = 0.01
+LINK_SCALE_MAX = 100.0
+LINK_SCALE_STEPS = 254.0
+
+
+def _coefficient_width(harmonic):
+    return 6 if harmonic <= 3 else 5
+
+
+def _mode_harmonics(mode, n):
+    if mode == LINK_MODE_FULL:
+        return list(range(1, int(n) + 1))
+    return list(range(1, 2 * int(n), 2))
+
+
+def _payload_bit_count(mode, n):
+    total = 6
+    for harmonic in _mode_harmonics(mode, n):
+        width = _coefficient_width(harmonic)
+        if mode in (LINK_MODE_ODD_SINE, LINK_MODE_ODD_COSINE):
+            total += width
+        else:
+            total += 2 * width
+    return total
+
+
+def _encode_scale(value):
+    if value <= 0.0 or not math.isfinite(value):
+        return 0
+    clamped = min(LINK_SCALE_MAX, max(LINK_SCALE_MIN, value))
+    ratio = math.log(clamped / LINK_SCALE_MIN) / math.log(LINK_SCALE_MAX / LINK_SCALE_MIN)
+    code = 1 + int(round(ratio * LINK_SCALE_STEPS))
+    return max(1, min(255, code))
+
+
+def _decode_scale(code):
+    if code == 0:
+        return 0.0
+    return LINK_SCALE_MIN * (LINK_SCALE_MAX / LINK_SCALE_MIN) ** ((code - 1) / LINK_SCALE_STEPS)
+
+
+def _encode_coefficient_bits(value, scale, width):
+    sign = 1 if value < 0.0 else 0
+    magnitude_bits = width - 1
+    levels = (1 << magnitude_bits) - 1
+    if scale <= 0.0:
+        magnitude = 0
+    else:
+        magnitude = int(round(min(1.0, abs(value) / scale) * levels))
+    if magnitude <= 0:
+        sign = 0
+        magnitude = 0
+    magnitude = min(levels, magnitude)
+    bits = [sign]
+    for shift in range(magnitude_bits - 1, -1, -1):
+        bits.append((magnitude >> shift) & 1)
+    return bits
+
+
+def _decode_coefficient_bits(bits, index, width, scale):
+    sign = bits[index]
+    magnitude_bits = width - 1
+    magnitude = 0
+    for offset in range(magnitude_bits):
+        magnitude = (magnitude << 1) | bits[index + 1 + offset]
+    new_index = index + width
+    if scale <= 0.0 or magnitude == 0:
+        return 0.0, new_index
+    levels = (1 << magnitude_bits) - 1
+    value = (magnitude / levels) * scale
+    return (-value if sign else value), new_index
+
+
+def _bytes_to_bits(data):
+    return "".join(format(byte, "08b") for byte in data)
+
+
+def _bits_to_bytes(bits):
+    padded = list(bits)
+    while len(padded) % 8:
+        padded.append(0)
+    out = []
+    for i in range(0, len(padded), 8):
+        byte = 0
+        for bit in padded[i:i + 8]:
+            byte = (byte << 1) | bit
+        out.append(byte)
+    return out
+
+
+def _clean_bitstream(text):
+    if not text:
+        raise ValueError("Type or paste the binary stream first.")
+    cleaned = "".join(ch for ch in text if not ch.isspace())
+    if not cleaned:
+        raise ValueError("Type or paste the binary stream first.")
+    invalid = sorted({ch for ch in cleaned if ch not in "01"})
+    if invalid:
+        raise ValueError("Binary stream contains non-binary characters: %s" % " ".join(invalid))
+    if len(cleaned) % 8 != 0:
+        raise ValueError(
+            "Binary stream has %d bits; expected a whole number of 8-bit bytes." % len(cleaned)
+        )
+    return [int(cleaned[i:i + 8], 2) for i in range(0, len(cleaned), 8)]
+
+
+def crc8_bytes(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x80:
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            else:
+                crc = (crc << 1) & 0xFF
+    return crc
+
+
+def _series_for_mode(coeff_map, mode, n):
+    series = []
+    for harmonic in _mode_harmonics(mode, n):
+        a_n, b_n = coeff_map.get(harmonic, (0.0, 0.0))
+        if mode == LINK_MODE_ODD_SINE:
+            a_n = 0.0
+        elif mode == LINK_MODE_ODD_COSINE:
+            b_n = 0.0
+        series.append((harmonic, a_n, b_n))
+    return series
+
+
+def _encode_mode(points, coeff_map, c0, mode, n, rmse_count=1001):
+    series = _series_for_mode(coeff_map, mode, n)
+    peak = abs(c0)
+    for _harmonic, a_n, b_n in series:
+        peak = max(peak, abs(a_n), abs(b_n))
+    scale_code = _encode_scale(peak)
+    scale = _decode_scale(scale_code)
+
+    payload_bits = _encode_coefficient_bits(c0, scale, 6)
+    for harmonic, a_n, b_n in series:
+        width = _coefficient_width(harmonic)
+        if mode == LINK_MODE_ODD_SINE:
+            payload_bits.extend(_encode_coefficient_bits(b_n, scale, width))
+        elif mode == LINK_MODE_ODD_COSINE:
+            payload_bits.extend(_encode_coefficient_bits(a_n, scale, width))
+        else:
+            payload_bits.extend(_encode_coefficient_bits(a_n, scale, width))
+            payload_bits.extend(_encode_coefficient_bits(b_n, scale, width))
+
+    expected_bits = _payload_bit_count(mode, n)
+    if len(payload_bits) != expected_bits:
+        raise ValueError("Internal encoding error: payload length mismatch.")
+
+    header = ((mode & 0x03) << 6) | (int(n) & 0x3F)
+    payload_bytes = _bits_to_bytes(payload_bits)
+    body = [header, scale_code] + payload_bytes
+    packet = [LINK_PREAMBLE_BYTE] + body + [crc8_bytes(body), LINK_STOP_BYTE]
+    bits = _bytes_to_bits(packet)
+
+    payload_bit_text = _bytes_to_bits(payload_bytes)[:expected_bits]
+    quantized_c0, quantized_coeffs = _decode_payload_bits(payload_bit_text, mode, n, scale)
+    rmse = compute_rmse(points, quantized_c0, quantized_coeffs, count=rmse_count)
+    return {
+        "mode": mode,
+        "mode_label": LINK_MODE_LABELS[mode],
+        "n": n,
+        "scale": scale,
+        "scale_code": scale_code,
+        "c0": quantized_c0,
+        "coeffs": quantized_coeffs,
+        "rmse": rmse,
+        "bytes": packet,
+        "bits": bits,
+        "bit_count": len(bits),
+        "byte_count": len(packet),
+        "grouped_bits": " ".join(bits[i:i + 8] for i in range(0, len(bits), 8)),
+    }
+
+
+def _decode_payload_bits(bit_text, mode, n, scale):
+    bits = [int(b) for b in bit_text]
+    index = 0
+    c0, index = _decode_coefficient_bits(bits, index, 6, scale)
+    coeffs = []
+    for harmonic in _mode_harmonics(mode, n):
+        width = _coefficient_width(harmonic)
+        if mode == LINK_MODE_ODD_SINE:
+            b_n, index = _decode_coefficient_bits(bits, index, width, scale)
+            a_n = 0.0
+        elif mode == LINK_MODE_ODD_COSINE:
+            a_n, index = _decode_coefficient_bits(bits, index, width, scale)
+            b_n = 0.0
+        else:
+            a_n, index = _decode_coefficient_bits(bits, index, width, scale)
+            b_n, index = _decode_coefficient_bits(bits, index, width, scale)
+        coeffs.append((harmonic, a_n, b_n))
+    return _normalise_number(c0), coeffs
+
+
+def encode_periodic_graph(points):
+    if len(points) < 2:
+        raise ValueError("Draw a graph with at least two points first.")
+    unique_t = sorted({round(float(t), 9) for t, _y in points})
+    if len(unique_t) < 2 or unique_t[-1] - unique_t[0] < 1e-4:
+        raise ValueError("The graph needs width along the x-axis.")
+    c0, full_coeffs = fourier_coefficients_full(points, LINK_MAX_CANDIDATE_HARMONIC)
+    coeff_map = {n: (a_n, b_n) for n, a_n, b_n in full_coeffs}
+    candidates = []
+    for mode, n in LINK_CANDIDATES:
+        candidates.append(_encode_mode(points, coeff_map, c0, mode, n))
+    best = min(candidates, key=lambda item: (round(item["rmse"], 12), item["byte_count"], item["mode"]))
+    best["rating"] = "%.6g" % best["rmse"]
+    return best
+
+
+def decode_bitstream(text):
+    data = _clean_bitstream(text)
+    position = 0
+    preamble_count = 0
+    while position < len(data) and data[position] == LINK_PREAMBLE_BYTE:
+        position += 1
+        preamble_count += 1
+    if preamble_count == 0:
+        raise ValueError("Missing calibration preamble 10101010 at the start of the stream.")
+    if len(data) - position < 3:
+        raise ValueError("Stream is too short to contain a header, scale and payload.")
+
+    header = data[position]
+    scale_code = data[position + 1]
+    mode = (header >> 6) & 0x03
+    n = header & 0x3F
+    if mode not in LINK_MODE_LABELS:
+        raise ValueError("Unsupported encoding mode %d." % mode)
+    if n < 1:
+        raise ValueError("Invalid harmonic count in header.")
+    if n > 31:
+        raise ValueError("Harmonic count in header is too large.")
+
+    payload_bits = _payload_bit_count(mode, n)
+    payload_bytes = (payload_bits + 7) // 8
+    body_start = position
+    payload_start = position + 2
+    crc_index = payload_start + payload_bytes
+    stop_index = crc_index + 1
+    expected_bytes = stop_index + 1
+    if len(data) < expected_bytes:
+        raise ValueError(
+            "Stream is too short: got %d bits, expected %d bits for this header."
+            % (len(data) * 8, expected_bytes * 8)
+        )
+    if len(data) > expected_bytes:
+        raise ValueError(
+            "Stream length mismatch: got %d bits, expected %d bits for this header."
+            % (len(data) * 8, expected_bytes * 8)
+        )
+    if data[stop_index] != LINK_STOP_BYTE:
+        raise ValueError("Missing end marker 01010101 at the end of the stream.")
+    received_crc = data[crc_index]
+    computed_crc = crc8_bytes(data[body_start:crc_index])
+    if received_crc != computed_crc:
+        raise ValueError(
+            "Checksum mismatch (got %02X, expected %02X). Re-check the transcribed bits."
+            % (received_crc, computed_crc)
+        )
+
+    scale = _decode_scale(scale_code)
+    payload_byte_values = data[payload_start:crc_index]
+    payload_bit_string = _bytes_to_bits(payload_byte_values)[:payload_bits]
+    c0, coeffs = _decode_payload_bits(payload_bit_string, mode, n, scale)
+    total_bytes = len(data)
+    return {
+        "mode": mode,
+        "mode_label": LINK_MODE_LABELS[mode],
+        "n": n,
+        "scale": scale,
+        "scale_code": scale_code,
+        "c0": c0,
+        "coeffs": coeffs,
+        "bytes": data,
+        "bit_count": total_bytes * 8,
+        "byte_count": total_bytes,
+        "preamble_count": preamble_count,
+    }
 
 
 def _compact_expression(value):
@@ -536,6 +852,7 @@ class FourierApp:
         self.root.geometry("1160x740")
         self.root.minsize(900, 600)
         self.last_result = None
+        self.last_binary_result = None
         self._build_ui()
 
     def _build_ui(self):
@@ -551,11 +868,19 @@ class FourierApp:
 
         analyse_tab = ttk.Frame(notebook, padding=10)
         reconstruct_tab = ttk.Frame(notebook, padding=10)
+        binary_send_tab = ttk.Frame(notebook, padding=10)
+        binary_receive_tab = ttk.Frame(notebook, padding=10)
         notebook.add(analyse_tab, text="  Draw \u2192 Odd Harmonics  ")
         notebook.add(reconstruct_tab, text="  Series \u2192 Graph  ")
+        notebook.add(binary_send_tab, text="  Graph \u2192 Binary  ")
+        notebook.add(binary_receive_tab, text="  Binary \u2192 Graph  ")
+        self.binary_send_tab = binary_send_tab
+        self.binary_receive_tab = binary_receive_tab
 
         self._build_analyse_tab(analyse_tab)
         self._build_reconstruct_tab(reconstruct_tab)
+        self._build_binary_send_tab(binary_send_tab)
+        self._build_binary_receive_tab(binary_receive_tab)
 
     def _build_analyse_tab(self, parent):
         parent.columnconfigure(1, weight=1)
@@ -706,6 +1031,148 @@ class FourierApp:
         self.reconstruct_canvas = GraphCanvas(right, interactive=False)
         self.reconstruct_canvas.grid(row=0, column=0, sticky="nsew")
 
+    def _build_binary_send_tab(self, parent):
+        parent.columnconfigure(1, weight=1)
+        parent.rowconfigure(0, weight=1)
+        left = ttk.Frame(parent)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(4, weight=1)
+
+        title = ttk.Label(left, text="Draw a periodic graph \u2192 binary", font=("Helvetica", 16, "bold"))
+        title.grid(row=0, column=0, sticky="w")
+        instructions = ttk.Label(
+            left,
+            text=(
+                "Drag across the plot from left (x = 0) to right (x = 2\u03c0) to draw one "
+                "full cycle. On release the graph is encoded into a compact binary stream. "
+                "Transmit it with the bulb: 1 = ON, 0 = OFF, one steady beat per bit "
+                "(about 0.5-0.8 s each), MSB first. The stream starts with calibration "
+                "bits 10101010 and ends with an end marker 01010101."
+            ),
+            wraplength=350,
+            justify="left",
+        )
+        instructions.grid(row=1, column=0, sticky="ew", pady=(4, 8))
+
+        controls = ttk.Frame(left)
+        controls.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(controls, text="Clear", command=self._clear_binary_sender).grid(row=0, column=0, padx=(0, 6))
+        ttk.Button(controls, text="Encode Binary", command=self._encode_current_binary).grid(row=0, column=1)
+
+        self.binary_send_status = ttk.Label(
+            left,
+            text="Draw a periodic graph to encode.",
+            wraplength=350,
+            justify="left",
+        )
+        self.binary_send_status.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+
+        text_frame = ttk.Frame(left)
+        text_frame.grid(row=4, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        self.binary_output = tk.Text(
+            text_frame,
+            width=42,
+            height=18,
+            wrap="char",
+            font=("Menlo" if self.root.tk.call("tk", "windowingsystem") == "aqua" else "Consolas", 10),
+            relief="solid",
+            borderwidth=1,
+            padx=6,
+            pady=6,
+        )
+        self.binary_output.grid(row=0, column=0, sticky="nsew")
+        y_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.binary_output.yview)
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        self.binary_output.configure(yscrollcommand=y_scroll.set)
+
+        buttons = ttk.Frame(left)
+        buttons.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        buttons.columnconfigure(0, weight=1)
+        buttons.columnconfigure(1, weight=1)
+        self.copy_binary_button = ttk.Button(buttons, text="Copy Binary", command=self._copy_binary)
+        self.copy_binary_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.send_binary_button = ttk.Button(
+            buttons,
+            text="Send to Binary \u2192 Graph",
+            command=self._send_binary_to_receiver,
+        )
+        self.send_binary_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        right = ttk.Frame(parent)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+        self.binary_send_canvas = GraphCanvas(right, interactive=True, on_draw_end=self._on_binary_draw_end)
+        self.binary_send_canvas.grid(row=0, column=0, sticky="nsew")
+
+    def _build_binary_receive_tab(self, parent):
+        parent.columnconfigure(1, weight=1)
+        parent.rowconfigure(0, weight=1)
+        left = ttk.Frame(parent)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(3, weight=1)
+
+        title = ttk.Label(left, text="Enter the received binary stream", font=("Helvetica", 16, "bold"))
+        title.grid(row=0, column=0, sticky="w")
+        instructions = ttk.Label(
+            left,
+            text=(
+                "Type the bits as you receive them, MSB first: 1 for bulb ON and 0 for "
+                "bulb OFF. Spaces and line breaks are ignored. Press Decode & Plot to "
+                "check the checksum and redraw the periodic graph."
+            ),
+            wraplength=350,
+            justify="left",
+        )
+        instructions.grid(row=1, column=0, sticky="ew", pady=(4, 8))
+
+        buttons = ttk.Frame(left)
+        buttons.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        ttk.Button(buttons, text="Decode & Plot", command=self._decode_binary_input).grid(
+            row=0, column=0, padx=(0, 6)
+        )
+        ttk.Button(buttons, text="Clear", command=self._clear_binary_receiver).grid(row=0, column=1)
+
+        text_frame = ttk.Frame(left)
+        text_frame.grid(row=3, column=0, sticky="nsew")
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+        self.binary_input = tk.Text(
+            text_frame,
+            width=42,
+            height=20,
+            wrap="char",
+            font=("Menlo" if self.root.tk.call("tk", "windowingsystem") == "aqua" else "Consolas", 10),
+            relief="solid",
+            borderwidth=1,
+            padx=6,
+            pady=6,
+            undo=True,
+        )
+        self.binary_input.grid(row=0, column=0, sticky="nsew")
+        y_scroll = ttk.Scrollbar(text_frame, orient="vertical", command=self.binary_input.yview)
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        self.binary_input.configure(yscrollcommand=y_scroll.set)
+
+        self.binary_receive_status = ttk.Label(
+            left,
+            text="Enter bits and press Decode & Plot.",
+            wraplength=350,
+            justify="left",
+        )
+        self.binary_receive_status.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+
+        right = ttk.Frame(parent)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+        self.binary_receive_canvas = GraphCanvas(right, interactive=False)
+        self.binary_receive_canvas.grid(row=0, column=0, sticky="nsew")
+
     def _set_status(self, label, text, error=False):
         label.configure(text=text, foreground="#b42318" if error else "#24292f")
 
@@ -827,6 +1294,98 @@ class FourierApp:
                 )
         except ValueError as exc:
             self._set_status(self.reconstruct_status, str(exc), error=True)
+
+
+    def _on_binary_draw_end(self, points):
+        self._encode_binary_points(points)
+
+    def _encode_current_binary(self):
+        self._encode_binary_points(list(self.binary_send_canvas.points))
+
+    def _encode_binary_points(self, points):
+        if len(points) < 2:
+            self._set_status(self.binary_send_status, "Draw a periodic graph first.", error=True)
+            return
+        try:
+            result = encode_periodic_graph(points)
+        except ValueError as exc:
+            self._set_status(self.binary_send_status, str(exc), error=True)
+            return
+        self.last_binary_result = result
+        self.binary_output.delete("1.0", tk.END)
+        self.binary_output.insert("1.0", result["grouped_bits"] + "\n")
+        low_seconds = int(round(result["bit_count"] * 0.5))
+        high_seconds = int(round(result["bit_count"] * 0.8))
+        self._set_status(
+            self.binary_send_status,
+            "Encoded %s (N = %d): %d bits (%d bytes). Quantized RMSE = %.6g. "
+            "At 0.5-0.8 s per bit that is about %d-%d s."
+            % (
+                result["mode_label"],
+                result["n"],
+                result["bit_count"],
+                result["byte_count"],
+                result["rmse"],
+                low_seconds,
+                high_seconds,
+            ),
+        )
+
+    def _clear_binary_sender(self):
+        self.binary_send_canvas.clear()
+        self.last_binary_result = None
+        self.binary_output.delete("1.0", tk.END)
+        self._set_status(self.binary_send_status, "Cleared. Draw a new periodic graph.")
+
+    def _copy_binary(self):
+        content = self.binary_output.get("1.0", tk.END).strip()
+        if not content:
+            self._set_status(self.binary_send_status, "Nothing to copy yet. Draw and encode first.", error=True)
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content + "\n")
+        self._set_status(self.binary_send_status, "Binary stream copied to clipboard.")
+
+    def _send_binary_to_receiver(self):
+        content = self.binary_output.get("1.0", tk.END).strip()
+        if not content:
+            self._set_status(self.binary_send_status, "Draw and encode a graph first.", error=True)
+            return
+        self.notebook.select(self.binary_receive_tab)
+        self.binary_input.delete("1.0", tk.END)
+        self.binary_input.insert("1.0", content + "\n")
+        self._decode_binary_input()
+
+    def _clear_binary_receiver(self):
+        self.binary_input.delete("1.0", tk.END)
+        self.binary_receive_canvas.clear()
+        self._set_status(self.binary_receive_status, "Cleared. Enter bits and press Decode & Plot.")
+
+    def _decode_binary_input(self):
+        text = self.binary_input.get("1.0", tk.END)
+        try:
+            result = decode_bitstream(text)
+            max_n = max((n for n, _a, _b in result["coeffs"]), default=1)
+            count = max(2001, min(16001, 4 * max_n + 1))
+            points = sample_coefficient_series(result["c0"], result["coeffs"], count=count)
+            self.binary_receive_canvas.set_curve(points)
+            values = [y for _t, y in points]
+            self._set_status(
+                self.binary_receive_status,
+                "Decoded OK (checksum valid): %s, N = %d, %d bits (%d bytes), scale = %.6g. "
+                "Range: %.6g to %.6g."
+                % (
+                    result["mode_label"],
+                    result["n"],
+                    result["bit_count"],
+                    result["byte_count"],
+                    result["scale"],
+                    min(values),
+                    max(values),
+                ),
+            )
+        except ValueError as exc:
+            self._set_status(self.binary_receive_status, str(exc), error=True)
 
 
 def main():

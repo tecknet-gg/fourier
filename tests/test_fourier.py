@@ -118,5 +118,66 @@ class ParsingTests(unittest.TestCase):
         self.assertGreaterEqual(len(points), 4 * 15 + 1)
 
 
+class BinaryLinkTests(unittest.TestCase):
+    def test_full_fourier_captures_even_harmonic(self):
+        points = []
+        for i in range(2001):
+            t = i / 2000.0
+            points.append((t, math.cos(2.0 * fourier.TWO_PI * t)))
+        c0, coeffs = fourier.fourier_coefficients_full(points, 3)
+        self.assertAlmostEqual(c0, 0.0, places=4)
+        table = {n: (a, b) for n, a, b in coeffs}
+        self.assertAlmostEqual(table[2][0], 1.0, places=4)
+        self.assertAlmostEqual(table[2][1], 0.0, places=4)
+
+    def test_odd_sine_graph_round_trip(self):
+        points = [(0.0, 1.0), (0.5, 1.0), (0.5, -1.0), (1.0, -1.0)]
+        result = fourier.encode_periodic_graph(points)
+        self.assertEqual(result["mode"], fourier.LINK_MODE_ODD_SINE)
+        self.assertEqual(result["bit_count"], 128)
+        decoded = fourier.decode_bitstream(result["grouped_bits"])
+        self.assertEqual(decoded["mode"], result["mode"])
+        self.assertEqual(decoded["n"], result["n"])
+        self.assertEqual(decoded["c0"], result["c0"])
+        self.assertEqual(decoded["coeffs"], result["coeffs"])
+        self.assertLess(result["rmse"], 0.2)
+
+    def test_general_periodic_graph_round_trip(self):
+        points = []
+        for i in range(600):
+            t = i / 600.0
+            x = fourier.TWO_PI * t
+            y = (
+                0.4
+                + 0.8 * math.sin(x)
+                + 0.2 * math.cos(2.0 * x)
+                + 0.3 * math.sin(3.0 * x)
+                + 0.15 * math.sin(4.0 * x)
+            )
+            points.append((t, y))
+        result = fourier.encode_periodic_graph(points)
+        self.assertEqual(result["mode"], fourier.LINK_MODE_FULL)
+        self.assertEqual(result["n"], 7)
+        self.assertEqual(result["bit_count"], 128)
+        decoded = fourier.decode_bitstream(result["grouped_bits"])
+        self.assertEqual(decoded["c0"], result["c0"])
+        self.assertEqual(decoded["coeffs"], result["coeffs"])
+        self.assertLess(result["rmse"], 0.03)
+
+    def test_bad_streams_rejected(self):
+        result = fourier.encode_periodic_graph([(0.0, 1.0), (0.5, -1.0), (1.0, 1.0)])
+        bad_crc = result["bits"][:-9] + ("1" if result["bits"][-9] == "0" else "0") + result["bits"][-8:]
+        with self.assertRaises(ValueError):
+            fourier.decode_bitstream(bad_crc)
+        no_preamble = result["bits"][8:]
+        with self.assertRaises(ValueError):
+            fourier.decode_bitstream(no_preamble)
+        bad_stop = result["bits"][:-8] + "00000000"
+        with self.assertRaises(ValueError):
+            fourier.decode_bitstream(bad_stop)
+        with self.assertRaises(ValueError):
+            fourier.decode_bitstream("1010 0201")
+
+
 if __name__ == "__main__":
     unittest.main()
